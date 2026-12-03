@@ -7,12 +7,14 @@ import { openExternal } from '../lib/tauri';
 import { IconExternal, IconRefresh } from '../components/Icons';
 import { StocktakeView } from './StocktakeView';
 import { TidyView } from '../components/tidy/TidyView';
+import { StockAlertView } from '../components/stockalert/StockAlertView';
+import { useStockAlertCount } from '../lib/useStockAlerts';
 
 const PAGES: SkuPage[] = ['lookup', '3d'];
 
 /**
  * 仓库：SKU 查询 / 3D 仓库两个页签，内容是 sku-kuwei 网站（框里打开，用 app 的登录免口令）；
- * 「盘点」「整理」两个页签是应用自己的（库位空位盘点见 StocktakeView，库位整理见 TidyView）。
+ * 「盘点」「整理」「预警」是应用自己的（库位空位盘点见 StocktakeView，库位整理见 TidyView，库存预警见 StockAlertView）。
  * 第一次打开后一直留着（切到别的页面只是藏起来），回来时不用重新加载数据；3D 页第一次点到才加载。
  *
  * 整理清单的数据放在这一层：3D 页的「整理」要知道清单里已经有哪些库位（不再建议），
@@ -27,12 +29,16 @@ export function WarehouseView({ active }: { active: boolean }) {
   const lang = skuLang(i18n.language);
   const isStock = whTab === 'stocktake';
   const isTidy = whTab === 'tidy';
-  const own = isStock || isTidy;
+  const isAlerts = whTab === 'alerts';
+  const own = isStock || isTidy || isAlerts;
+  const alertCount = useStockAlertCount();
   const tab: SkuPage = whTab === '3d' ? '3d' : 'lookup';
   const [stockSeen, setStockSeen] = useState(isStock);
   if (isStock && !stockSeen) setStockSeen(true);
   const [tidySeen, setTidySeen] = useState(isTidy);
   if (isTidy && !tidySeen) setTidySeen(true);
+  const [alertsSeen, setAlertsSeen] = useState(isAlerts);
+  if (isAlerts && !alertsSeen) setAlertsSeen(true);
   const [mounted, setMounted] = useState<Record<SkuPage, boolean>>({ lookup: whTab === 'lookup', '3d': whTab === '3d' });
   const [gen, setGen] = useState<Record<SkuPage, number>>({ lookup: 0, '3d': 0 });
   const [initQ, setInitQ] = useState<Record<SkuPage, string>>({ lookup: '', '3d': '' });
@@ -139,6 +145,10 @@ export function WarehouseView({ active }: { active: boolean }) {
           <button role="tab" aria-selected={isTidy} className={isTidy ? 'active' : ''} onClick={() => setWhTab('tidy')}>
             {t('warehouse.tidy')}
           </button>
+          <button role="tab" aria-selected={isAlerts} className={isAlerts ? 'active' : ''} onClick={() => setWhTab('alerts')} id="wv-tab-alerts">
+            {t('warehouse.alerts')}
+            {alertCount > 0 && <span className="td-n wv-count">{alertCount}</span>}
+          </button>
         </div>
         <div className="grow" />
         {!own && (
@@ -168,6 +178,11 @@ export function WarehouseView({ active }: { active: boolean }) {
             <TidyCtx.Provider value={tidy}>
               <TidyView active={active && isTidy} onShow3d={(loc) => open('3d', loc, 'tidy')} />
             </TidyCtx.Provider>
+          </div>
+        )}
+        {alertsSeen && (
+          <div className={`wv-stock ${isAlerts ? 'on' : ''}`}>
+            <StockAlertView active={active && isAlerts} onLookup={(sku) => open('lookup', sku)} />
           </div>
         )}
         {PAGES.map(

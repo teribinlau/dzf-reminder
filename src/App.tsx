@@ -23,6 +23,7 @@ import { AlertView } from './views/AlertView';
 import { DiscussionsView } from './views/DiscussionsView';
 import { WarehouseView } from './views/WarehouseView';
 import { useDiscussions } from './lib/useDiscussions';
+import { useStockAlertWatcher } from './lib/useStockAlerts';
 import { IconCalendar, IconChat, IconList, IconPlus, IconSliders, IconUser, IconWarehouse } from './components/Icons';
 
 export default function App() {
@@ -69,6 +70,8 @@ function Shell() {
   const overdue = occs.filter((o) => o.isOverdue && !o.snoozedUntil).length;
 
   const ready = session && loaded && me && me.active;
+  // 库存预警：后台每 10 分钟问一次 SKU 工具有没有新同步的库存，有就交给数据库算（新预警由数据库建提醒派给班组）
+  useStockAlertWatcher(!!ready);
 
   // 自动更新：启动后查一次，之后每 6 小时查一次，新版本在后台下好，
   // 装不装由用户点顶部那条提示决定（Windows 上安装会关掉应用，不能说装就装）。

@@ -31,8 +31,8 @@ import { MAX_UPLOAD_MB, type FileBucket } from './repo';
 import i18n from '../i18n';
 
 export type View = 'calendar' | 'board' | 'discussions' | 'settings' | 'warehouse';
-/** 「仓库」页的页签：SKU 查询 / 3D 仓库（网站嵌在框里）/ 盘点 / 整理（应用自己的） */
-export type WarehouseTab = 'lookup' | '3d' | 'stocktake' | 'tidy';
+/** 「仓库」页的页签：SKU 查询 / 3D 仓库（网站嵌在框里）/ 盘点 / 整理 / 预警（应用自己的） */
+export type WarehouseTab = 'lookup' | '3d' | 'stocktake' | 'tidy' | 'alerts';
 /** 盘点页的位置：打开的是哪次盘点、哪条通道、相机开着没有（安卓返回键一层层关） */
 export interface StocktakeNav {
   stTake: string | null;
@@ -70,7 +70,7 @@ function loadNav(): { whTab: WarehouseTab; stTake: string | null; stAisle: strin
     const raw = sessionStorage.getItem(NAV_KEY);
     if (raw) {
       const n = JSON.parse(raw) as { whTab?: string; stTake?: string | null; stAisle?: string | null };
-      const whTab = n.whTab === '3d' || n.whTab === 'stocktake' || n.whTab === 'tidy' ? n.whTab : 'lookup';
+      const whTab = n.whTab === '3d' || n.whTab === 'stocktake' || n.whTab === 'tidy' || n.whTab === 'alerts' ? n.whTab : 'lookup';
       return { whTab, stTake: n.stTake ?? null, stAisle: n.stTake ? (n.stAisle ?? null) : null };
     }
   } catch {

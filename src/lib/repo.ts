@@ -13,7 +13,12 @@ import type {
   Reminder,
   ReminderInput,
   Snooze,
+  StockAlertResult,
+  StockAlertRuleInput,
+  StockAlertState,
+  StockLevel,
   StockMark,
+  StockSys,
   Stocktake,
   StocktakeImportRow,
   StocktakePhoto,
@@ -29,6 +34,7 @@ import type {
 import { parseSnapshot, type StockSnapshot } from './stocktakeBuild';
 import { parseBatchSnapshot, type BatchSnapshot } from './tidyExport';
 import { parseRackSnapshot, type RackSnapshot } from './tidySuggest';
+import { parseLevels } from './stockAlerts';
 import { SKU_ORIGIN } from './warehouse';
 
 export interface Session {
@@ -197,6 +203,26 @@ export interface Repo {
    * 来自「SKU 库位查询」的 /api/stock?hall=1,2,3,4&dims=1。出错抛 StockFetchError。
    */
   stockRacks(): Promise<RackSnapshot>;
+
+  // 库存预警（0015 迁移）：SKU 工具同步来的四个系统库存，按规则列出缺货 / 低于下限的 SKU，新出现的建提醒派给班组
+  /** 设置、规则、各系统处理到哪次同步、预警。ready = false：数据库里还没有这些表（0015 迁移没跑） */
+  loadStockAlerts(): Promise<StockAlertState>;
+  /** 上次处理过的库存合计（规则编辑里选客户 / SKU、预览「会列出几个」用） */
+  loadStockLevels(): Promise<StockLevel[]>;
+  /** 预警几张表有变化（别人的 app 交了数据、改了规则、选了班组） */
+  subscribeStockAlerts(onChange: () => void): () => void;
+  /**
+   * 问「SKU 库位查询」有没有新数据（md5 = 上次处理过的；/api/stock?levels=1&v=md5），有就整份交给数据库算
+   * （stock_alert_apply：判断哪个系统是新同步、比上次、建提醒都在数据库里，谁的 app 交都一样，同一次同步只算一次）。
+   * 返回 null = 没有新数据。force = 管理员「照样算」的系统（这时不带 md5，一定拿整份）。
+   * 取数据出错抛 StockFetchError；数据库出错抛数据库的错。
+   */
+  checkStockAlerts(md5: string, force?: StockSys[]): Promise<StockAlertResult | null>;
+  /** 加 / 改一条规则（同一个客户 / SKU 已经有就改那条）；数据库随后重新算这个系统的预警（不建提醒） */
+  saveStockAlertRule(rule: StockAlertRuleInput, name: string): Promise<void>;
+  deleteStockAlertRule(id: string): Promise<void>;
+  /** 管理员：预警提醒派给哪个班组；null = 只在预警页上列，不建提醒 */
+  setStockAlertTeam(teamId: string | null): Promise<void>;
 }
 
 /** 结束了的整理任务在清单里留这么多天 */
@@ -951,5 +977,104 @@ export class SupabaseRepo implements Repo {
     } catch (e) {
       throw new StockFetchError('server', String((e as Error)?.message ?? e));
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 库存预警
+  // ---------------------------------------------------------------------------
+  async loadStockAlerts(): Promise<StockAlertState> {
+    const [cfg, rules, sys] = await Promise.all([
+      this.client.from('stock_alert_config').select('*').eq('id', 1).maybeSingle(),
+      this.client.from('stock_alert_rules').select('*').order('sys').order('cust').order('sku'),
+      this.client.from('stock_alert_sys').select('*'),
+    ]);
+    for (const r of [cfg, rules, sys]) {
+      if (r.error) {
+        if (missingTable(r.error)) return { ready: false, config: null, rules: [], sys: [], alerts: [] };
+        throw r.error;
+      }
+    }
+    const alerts: StockAlertState['alerts'] = [];
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await this.client.from('stock_alerts').select('*').order('sys').order('sku').range(from, from + PAGE - 1);
+      if (error) throw error;
+      alerts.push(...((data ?? []) as StockAlertState['alerts']));
+      if ((data ?? []).length < PAGE) break;
+    }
+    return {
+      ready: true,
+      config: (cfg.data as StockAlertState['config']) ?? null,
+      rules: (rules.data ?? []) as StockAlertState['rules'],
+      sys: (sys.data ?? []) as StockAlertState['sys'],
+      alerts,
+    };
+  }
+
+  async loadStockLevels(): Promise<StockLevel[]> {
+    const out: StockLevel[] = [];
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await this.client.from('stock_levels').select('*').order('sys').order('sku').range(from, from + PAGE - 1);
+      if (error) {
+        if (missingTable(error)) return [];
+        throw error;
+      }
+      out.push(...((data ?? []) as StockLevel[]));
+      if ((data ?? []).length < PAGE) break;
+    }
+    return out;
+  }
+
+  subscribeStockAlerts(onChange: () => void): () => void {
+    // 单独一个频道：表还不存在（迁移没跑）时只是这个频道订阅失败，不影响别的
+    let ch = this.client.channel('dzf-stock-alerts');
+    for (const table of ['stock_alerts', 'stock_alert_rules', 'stock_alert_sys', 'stock_alert_config']) {
+      ch = ch.on('postgres_changes', { event: '*', schema: 'public', table }, () => onChange());
+    }
+    const channel = ch.subscribe();
+    return () => {
+      void this.client.removeChannel(channel);
+    };
+  }
+
+  async checkStockAlerts(md5: string, force: StockSys[] = []): Promise<StockAlertResult | null> {
+    const ask = force.length || !/^[0-9a-f]{32}$/.test(md5) ? 'levels=1' : `levels=1&v=${md5}`;
+    const j = await this.stockJson(ask);
+    let feed: ReturnType<typeof parseLevels>;
+    try {
+      feed = parseLevels(j);
+    } catch (e) {
+      throw new StockFetchError('server', String((e as Error)?.message ?? e));
+    }
+    if (feed.same) return null;
+    const { data, error } = await this.client.rpc('stock_alert_apply', {
+      p_md5: feed.md5,
+      p_sync: feed.sync,
+      p_levels: feed.levels,
+      p_force: force.length ? force : null,
+    });
+    if (error) throw error;
+    return data as StockAlertResult;
+  }
+
+  async saveStockAlertRule(rule: StockAlertRuleInput, name: string): Promise<void> {
+    const { error } = await this.client.rpc('stock_alert_rule_save', {
+      p_sys: rule.sys,
+      p_cust: rule.cust,
+      p_sku: rule.sku,
+      p_min: rule.min_qty,
+      p_zero: rule.zero,
+      p_name: name || null,
+    });
+    if (error) throw error;
+  }
+
+  async deleteStockAlertRule(id: string): Promise<void> {
+    const { error } = await this.client.rpc('stock_alert_rule_delete', { p_id: id });
+    if (error) throw error;
+  }
+
+  async setStockAlertTeam(teamId: string | null): Promise<void> {
+    const { error } = await this.client.rpc('stock_alert_set_team', { p_team: teamId });
+    if (error) throw error;
   }
 }

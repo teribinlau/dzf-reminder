@@ -16,7 +16,12 @@ import type {
   Reminder,
   ReminderInput,
   Snooze,
+  StockAlertResult,
+  StockAlertRuleInput,
+  StockAlertState,
+  StockLevel,
   StockMark,
+  StockSys,
   Stocktake,
   StocktakeImportRow,
   StocktakePhoto,
@@ -33,8 +38,10 @@ import { addBlocked, applyTidyAct, draftToTask, isSlot } from './tidy';
 import { parseBatchSnapshot, type BatchSnapshot } from './tidyExport';
 import type { RackSnapshot } from './tidySuggest';
 import { demoRackSnapshot } from './demoRacks';
+import { applyFeed, evalSystem, reminderText, type AlertDb, type LevelRow, type LevelsFeed } from './stockAlerts';
+import { demoFeeds, demoMd5, demoRules } from './demoStockAlerts';
 import { localToUtc } from './recurrence';
-import { toZonedTime } from 'date-fns-tz';
+import { formatInTimeZone, toZonedTime } from 'date-fns-tz';
 import { TZ } from './types';
 
 const T_IN = '11111111-1111-4111-8111-111111111111';
@@ -1324,5 +1331,153 @@ export class DemoRepo implements Repo {
     if (fail === 'net' || (globalThis as { __dzfOffline?: boolean }).__dzfOffline) throw new StockFetchError('net', 'Failed to fetch');
     if (fail === 'server' || fail === '404') throw new StockFetchError('server', 'HTTP 500');
     return demoRackSnapshot();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 库存预警（演示：内存里，规则和数据库里的函数一样 —— stockAlerts.ts）
+  // ---------------------------------------------------------------------------
+  private sa: AlertDb = { config: { team_id: T_OUT, md5: '', updated_by: DEMO_USERS.admin, updated_at: ago(60 * 20) }, rules: [], levels: [], sys: [], alerts: [] };
+  /** SKU 工具那边现在的数据（window.__dzfDemoStockSync 改它） */
+  private saFeed: LevelsFeed = { md5: '', sync: {}, levels: {} };
+  private saListeners = new Set<() => void>();
+
+  constructor() {
+    this.initStockAlerts();
+  }
+
+  private initStockAlerts(): void {
+    const [y, d] = demoFeeds(at(-1, '17:05'), at(0, '08:45'));
+    this.sa.rules = demoRules('u-wang', '小王', ago(60 * 24 * 3));
+    applyFeed(this.sa, y, [], at(-1, '17:06'));
+    const { keys } = applyFeed(this.sa, d, [], at(0, '08:46'));
+    this.saRemind(keys, at(0, '08:46'));
+    this.saFeed = d;
+    (globalThis as { __dzfDemoStockSync?: (patch: Partial<Record<StockSys, LevelRow[]>>) => string }).__dzfDemoStockSync = (patch) => {
+      const now = new Date().toISOString();
+      const feed: LevelsFeed = JSON.parse(JSON.stringify(this.saFeed));
+      for (const [sys, rows] of Object.entries(patch) as Array<[StockSys, LevelRow[]]>) {
+        feed.levels[sys] = rows;
+        feed.sync[sys] = { at: now, dt: formatInTimeZone(new Date(now), TZ, 'MM-dd HH:mm') };
+      }
+      feed.md5 = demoMd5();
+      this.saFeed = feed;
+      return feed.md5;
+    };
+  }
+
+  private saEmit() {
+    this.saListeners.forEach((l) => l());
+  }
+
+  /** 这次新出现 / 升级成 0 的预警 → 一条提醒派给班组（和数据库里的 stock_alert_remind 一样） */
+  private saRemind(keys: Array<{ sys: StockSys; sku: string }>, now: string): string | null {
+    const team = this.sa.config.team_id;
+    if (!keys.length || !team || !this.data.teams.some((t) => t.id === team)) return null;
+    const hit = new Set(keys.map((k) => `${k.sys}|${k.sku}`));
+    const list = this.sa.alerts.filter((a) => hit.has(`${a.sys}|${a.sku}`));
+    if (!list.length) return null;
+    const by = this.data.profiles.find((p) => p.id === this.sa.config.updated_by && p.active)?.id ?? this.session?.userId;
+    if (!by) return null;
+    const txt = reminderText(list);
+    const r = reminder({
+      ...txt,
+      due_at: now,
+      skip_holidays: false,
+      remind_before_min: 0,
+      overdue_repeat_min: 60,
+      visibility: 'team',
+      team_id: team,
+      created_by: by,
+      source: 'stock',
+      created_at: now,
+      updated_at: now,
+    });
+    r.source_key = `alert:${r.id}`;
+    this.data.reminders.push(r);
+    this.data.assignees.push({ id: uid(), reminder_id: r.id, user_id: null, team_id: team });
+    list.forEach((a) => (a.reminder_id = r.id));
+    return r.id;
+  }
+
+  /** 测试用：window.__dzfNoStockAlerts = true 时模拟数据库还没跑 0015 迁移 */
+  async loadStockAlerts(): Promise<StockAlertState> {
+    this.stNet();
+    if ((globalThis as { __dzfNoStockAlerts?: boolean }).__dzfNoStockAlerts) return { ready: false, config: null, rules: [], sys: [], alerts: [] };
+    return JSON.parse(JSON.stringify({ ready: true, config: this.sa.config, rules: this.sa.rules, sys: this.sa.sys, alerts: this.sa.alerts })) as StockAlertState;
+  }
+
+  async loadStockLevels(): Promise<StockLevel[]> {
+    this.stNet();
+    return this.sa.levels.map((l) => ({ ...l }));
+  }
+
+  subscribeStockAlerts(onChange: () => void): () => void {
+    this.saListeners.add(onChange);
+    return () => this.saListeners.delete(onChange);
+  }
+
+  /** 演示：数据来自 saFeed；出错的模拟开关和 stockSnapshot 一样（window.__dzfStockErr） */
+  async checkStockAlerts(md5: string, force: StockSys[] = []): Promise<StockAlertResult | null> {
+    await new Promise((r) => setTimeout(r, 150));
+    const fail = (globalThis as { __dzfStockErr?: string }).__dzfStockErr;
+    if (fail === 'auth') throw new StockFetchError('auth');
+    if (fail === 'net' || (globalThis as { __dzfOffline?: boolean }).__dzfOffline) throw new StockFetchError('net', 'Failed to fetch');
+    if (fail === 'server' || fail === '404') throw new StockFetchError('server', 'BUSY');
+    if (!force.length && md5 === this.saFeed.md5) return null;
+    const me = this.stMe();
+    if (!me?.active) throw Object.assign(new Error('not allowed'), { code: '42501' });
+    const now = new Date().toISOString();
+    const { result, keys } = applyFeed(this.sa, JSON.parse(JSON.stringify(this.saFeed)) as LevelsFeed, me.role === 'admin' ? force : [], now);
+    const reminderId = this.saRemind(keys, now);
+    this.saEmit();
+    if (reminderId) this.emit();
+    return { ...result, reminder: reminderId };
+  }
+
+  private saReeval(sys: StockSys) {
+    evalSystem(this.sa, sys, null, { at: null, dt: '', silent: true, force: true, now: new Date().toISOString() });
+    this.saEmit();
+  }
+
+  async saveStockAlertRule(rule: StockAlertRuleInput, name: string): Promise<void> {
+    this.stNet();
+    const me = this.stMe();
+    if (!me?.active) throw Object.assign(new Error('not allowed'), { code: '42501' });
+    const cust = rule.cust.trim();
+    const sku = rule.sku.trim();
+    if ((!cust && !sku) || (rule.min_qty != null && (rule.min_qty < 1 || rule.min_qty > 1000000))) throw Object.assign(new Error('bad rule'), { code: '22023' });
+    const known = sku ? (this.sa.levels.find((l) => l.sys === rule.sys && l.sku === sku)?.cust ?? this.sa.alerts.find((a) => a.sys === rule.sys && a.sku === sku)?.cust ?? '') : '';
+    const row = {
+      sys: rule.sys,
+      cust: sku ? cust || known : cust,
+      sku,
+      min_qty: rule.min_qty,
+      zero: rule.zero,
+      updated_by: me.id,
+      updated_by_name: name || me.name,
+      updated_at: new Date().toISOString(),
+    };
+    const i = this.sa.rules.findIndex((r) => r.sys === rule.sys && (sku ? r.sku === sku : r.sku === '' && r.cust === cust));
+    if (i >= 0) this.sa.rules[i] = { ...this.sa.rules[i], ...row };
+    else this.sa.rules.push({ id: `${demoMd5().slice(0, 8)}-0000-4000-8000-${demoMd5().slice(0, 12)}`, ...row });
+    this.saReeval(rule.sys);
+  }
+
+  async deleteStockAlertRule(id: string): Promise<void> {
+    this.stNet();
+    if (!this.stMe()?.active) throw Object.assign(new Error('not allowed'), { code: '42501' });
+    const r = this.sa.rules.find((x) => x.id === id);
+    if (!r) return;
+    this.sa.rules = this.sa.rules.filter((x) => x.id !== id);
+    this.saReeval(r.sys);
+  }
+
+  async setStockAlertTeam(teamId: string | null): Promise<void> {
+    this.stNet();
+    const me = this.stMe();
+    if (me?.role !== 'admin') throw Object.assign(new Error('not allowed'), { code: '42501' });
+    if (teamId && !this.data.teams.some((t) => t.id === teamId)) throw Object.assign(new Error('team not found'), { code: 'P0002' });
+    this.sa.config = { ...this.sa.config, team_id: teamId, updated_by: me.id, updated_at: new Date().toISOString() };
+    this.saEmit();
   }
 }

@@ -55,7 +55,7 @@ export function ReminderCard({ o, variant = 'full', showDate = false }: Props) {
     teamName(team, lang),
     o.reminder.priority === 'high' ? t('priority.highLabel') : '',
     o.reminder.rrule ? repeatLabel(o.reminder) : '',
-    o.reminder.source === 'notion' ? 'Notion' : '',
+    o.reminder.source === 'notion' ? 'Notion' : o.reminder.source === 'stock' ? t('stockAlert.badge') : '',
     o.reminder.require_upload ? t('submit.badge') : '',
   ]
     .filter(Boolean)

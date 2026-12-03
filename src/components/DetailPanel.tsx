@@ -272,6 +272,25 @@ export function DetailPanel() {
         </div>
       )}
 
+      {r.source === 'stock' && (
+        <div className="sync-note stock">
+          <span className="sync-badge">{t('stockAlert.badge')}</span>
+          <span>{t('stockAlert.reminderHint')}</span>
+          <button
+            className="mini-btn on"
+            id="dp-open-alerts"
+            onClick={() => {
+              const st = useStore.getState();
+              st.select(null);
+              st.setView('warehouse');
+              st.setWhTab('alerts');
+            }}
+          >
+            {t('stockAlert.open')}
+          </button>
+        </div>
+      )}
+
       {notes && (
         <div className="field" style={{ gap: 6 }}>
           <span className="kicker">{t('detail.notes')}</span>

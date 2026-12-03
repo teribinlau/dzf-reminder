@@ -398,3 +398,102 @@ export type TidyAct =
   | { action: 'done' }
   | { action: 'cancel' }
   | { action: 'retarget'; dst: string };
+
+// ---------------------------------------------------------------------------
+// 库存预警（0015 迁移）：SKU 工具同步来的四个系统库存，按规则列出缺货 / 低于下限的 SKU
+// ---------------------------------------------------------------------------
+export type StockSys = 'B3' | 'DECGN' | 'HP' | 'DZF';
+export const STOCK_SYS: StockSys[] = ['B3', 'DECGN', 'HP', 'DZF'];
+
+export interface StockAlertConfig {
+  /** 预警提醒派给哪个班组；null = 只在预警页上列，不建提醒 */
+  team_id: string | null;
+  /** 最近一次处理过的 SKU 工具数据（md5） */
+  md5: string;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+/** 规则：sku 空 = 这个客户的所有 SKU；sku 不空 = 单独设的这个 SKU（整条优先于客户的） */
+export interface StockAlertRule {
+  id: string;
+  sys: StockSys;
+  cust: string;
+  sku: string;
+  /** 可用 < N 预警；null = 不按件数 */
+  min_qty: number | null;
+  /** 从有货变成 0 预警 */
+  zero: boolean;
+  updated_by: string | null;
+  updated_by_name: string;
+  updated_at: string;
+}
+
+/** 各系统处理到哪次同步了；held_* = 看着不对（一下子很多 SKU 变成 0）、先没算的那次 */
+export interface StockAlertSys {
+  sys: StockSys;
+  sync_at: string | null;
+  sync_dt: string;
+  skus: number;
+  checked_at: string | null;
+  held_at: string | null;
+  held_dt: string;
+  held_drop: number | null;
+  held_total: number | null;
+}
+
+export type StockAlertKind = 'zero' | 'low';
+
+export interface StockAlert {
+  sys: StockSys;
+  sku: string;
+  cust: string;
+  kind: StockAlertKind;
+  avail: number;
+  onhand: number;
+  out_qty: number;
+  /** 暂存 + 不良品的在库（不算可用，只做提示） */
+  other: number;
+  min_qty: number | null;
+  /** 出预警前的可用；第一次当底数 / 改规则算出来的没有 */
+  prev_avail: number | null;
+  /** 系统里已经没有这个 SKU 的库存了 */
+  gone: boolean;
+  since: string;
+  sync_at: string | null;
+  /** 建过提醒的时间；改规则算出来的没有 */
+  notified_at: string | null;
+  reminder_id: string | null;
+  updated_at: string;
+}
+
+/** 上次处理过的库存合计（一个系统一个 SKU 一行；没货的不在里面） */
+export interface StockLevel {
+  sys: StockSys;
+  sku: string;
+  cust: string;
+  onhand: number;
+  out_qty: number;
+  other: number;
+  avail: number;
+}
+
+export interface StockAlertState {
+  /** false = 数据库里还没有库存预警的表（0015 迁移没跑） */
+  ready: boolean;
+  config: StockAlertConfig | null;
+  rules: StockAlertRule[];
+  sys: StockAlertSys[];
+  alerts: StockAlert[];
+}
+
+/** 交一次数据的结果：done 处理了的系统、held 看着不对没算的、need 该处理却没给数据的；notified 新预警数；reminder 建的提醒 */
+export interface StockAlertResult {
+  done: StockSys[];
+  held: StockSys[];
+  need: StockSys[];
+  notified: number;
+  reminder: string | null;
+}
+
+export type StockAlertRuleInput = Pick<StockAlertRule, 'sys' | 'cust' | 'sku' | 'min_qty' | 'zero'>;
