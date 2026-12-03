@@ -204,7 +204,7 @@ export interface Repo {
    */
   stockRacks(): Promise<RackSnapshot>;
 
-  // 库存预警（0015 迁移）：SKU 工具同步来的四个系统库存，按规则列出缺货 / 低于下限的 SKU，新出现的建提醒派给班组
+  // 库存预警（0015 迁移；0016 加了按动销「够卖不到几天」）：SKU 工具同步来的四个系统库存，按规则列出缺货 / 库存紧张的 SKU，新出现的建提醒派给班组
   /** 设置、规则、各系统处理到哪次同步、预警。ready = false：数据库里还没有这些表（0015 迁移没跑） */
   loadStockAlerts(): Promise<StockAlertState>;
   /** 上次处理过的库存合计（规则编辑里选客户 / SKU、预览「会列出几个」用） */
@@ -223,6 +223,8 @@ export interface Repo {
   deleteStockAlertRule(id: string): Promise<void>;
   /** 管理员：预警提醒派给哪个班组；null = 只在预警页上列，不建提醒 */
   setStockAlertTeam(teamId: string | null): Promise<void>;
+  /** 管理员（0016）：默认「够卖不到几天就提醒」，0 = 默认不按天数；数据库随后重新算四个系统（不建提醒） */
+  setStockAlertCover(days: number): Promise<void>;
 }
 
 /** 结束了的整理任务在清单里留这么多天 */
@@ -1057,15 +1059,24 @@ export class SupabaseRepo implements Repo {
   }
 
   async saveStockAlertRule(rule: StockAlertRuleInput, name: string): Promise<void> {
-    const { error } = await this.client.rpc('stock_alert_rule_save', {
+    const args = {
       p_sys: rule.sys,
       p_cust: rule.cust,
       p_sku: rule.sku,
       p_min: rule.min_qty,
       p_zero: rule.zero,
       p_name: name || null,
-    });
-    if (error) throw error;
+    };
+    // p_cover（0016）：-1 = 跟默认，0 = 不按天数，1–365 = 天数
+    const { error } = await this.client.rpc('stock_alert_rule_save', { ...args, p_cover: rule.cover_days ?? -1 });
+    if (!error) return;
+    // 数据库还没跑 0016（没有带 p_cover 的函数）：天数存不了，件数 / 变成 0 照样存
+    if (error.code === 'PGRST202' && rule.cover_days == null) {
+      const r = await this.client.rpc('stock_alert_rule_save', args);
+      if (r.error) throw r.error;
+      return;
+    }
+    throw error;
   }
 
   async deleteStockAlertRule(id: string): Promise<void> {
@@ -1075,6 +1086,11 @@ export class SupabaseRepo implements Repo {
 
   async setStockAlertTeam(teamId: string | null): Promise<void> {
     const { error } = await this.client.rpc('stock_alert_set_team', { p_team: teamId });
+    if (error) throw error;
+  }
+
+  async setStockAlertCover(days: number): Promise<void> {
+    const { error } = await this.client.rpc('stock_alert_set_cover', { p_days: days });
     if (error) throw error;
   }
 }

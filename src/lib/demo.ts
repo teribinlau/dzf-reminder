@@ -34,6 +34,7 @@ import type {
   TidyDraft,
   TidyTask,
 } from './types';
+import { STOCK_SYS } from './types';
 import { addBlocked, applyTidyAct, draftToTask, isSlot } from './tidy';
 import { parseBatchSnapshot, type BatchSnapshot } from './tidyExport';
 import type { RackSnapshot } from './tidySuggest';
@@ -1336,7 +1337,7 @@ export class DemoRepo implements Repo {
   // ---------------------------------------------------------------------------
   // 库存预警（演示：内存里，规则和数据库里的函数一样 —— stockAlerts.ts）
   // ---------------------------------------------------------------------------
-  private sa: AlertDb = { config: { team_id: T_OUT, md5: '', updated_by: DEMO_USERS.admin, updated_at: ago(60 * 20) }, rules: [], levels: [], sys: [], alerts: [] };
+  private sa: AlertDb = { config: { team_id: T_OUT, md5: '', cover_default: 7, updated_by: DEMO_USERS.admin, updated_at: ago(60 * 20) }, rules: [], levels: [], sys: [], alerts: [] };
   /** SKU 工具那边现在的数据（window.__dzfDemoStockSync 改它） */
   private saFeed: LevelsFeed = { md5: '', sync: {}, levels: {} };
   private saListeners = new Set<() => void>();
@@ -1399,11 +1400,13 @@ export class DemoRepo implements Repo {
     return r.id;
   }
 
-  /** 测试用：window.__dzfNoStockAlerts = true 时模拟数据库还没跑 0015 迁移 */
+  /** 测试用：window.__dzfNoStockAlerts = true 时模拟数据库还没跑 0015 迁移；__dzfNoStockCover = true：跑了 0015、没跑 0016 */
   async loadStockAlerts(): Promise<StockAlertState> {
     this.stNet();
     if ((globalThis as { __dzfNoStockAlerts?: boolean }).__dzfNoStockAlerts) return { ready: false, config: null, rules: [], sys: [], alerts: [] };
-    return JSON.parse(JSON.stringify({ ready: true, config: this.sa.config, rules: this.sa.rules, sys: this.sa.sys, alerts: this.sa.alerts })) as StockAlertState;
+    const st = JSON.parse(JSON.stringify({ ready: true, config: this.sa.config, rules: this.sa.rules, sys: this.sa.sys, alerts: this.sa.alerts })) as StockAlertState;
+    if ((globalThis as { __dzfNoStockCover?: boolean }).__dzfNoStockCover && st.config) delete st.config.cover_default;
+    return st;
   }
 
   async loadStockLevels(): Promise<StockLevel[]> {
@@ -1445,7 +1448,13 @@ export class DemoRepo implements Repo {
     if (!me?.active) throw Object.assign(new Error('not allowed'), { code: '42501' });
     const cust = rule.cust.trim();
     const sku = rule.sku.trim();
-    if ((!cust && !sku) || (rule.min_qty != null && (rule.min_qty < 1 || rule.min_qty > 1000000))) throw Object.assign(new Error('bad rule'), { code: '22023' });
+    const cover = rule.cover_days;
+    if (
+      (!cust && !sku) ||
+      (rule.min_qty != null && (rule.min_qty < 1 || rule.min_qty > 1000000)) ||
+      (cover != null && (!Number.isInteger(cover) || cover < 0 || cover > 365))
+    )
+      throw Object.assign(new Error('bad rule'), { code: '22023' });
     const known = sku ? (this.sa.levels.find((l) => l.sys === rule.sys && l.sku === sku)?.cust ?? this.sa.alerts.find((a) => a.sys === rule.sys && a.sku === sku)?.cust ?? '') : '';
     const row = {
       sys: rule.sys,
@@ -1453,6 +1462,7 @@ export class DemoRepo implements Repo {
       sku,
       min_qty: rule.min_qty,
       zero: rule.zero,
+      cover_days: cover,
       updated_by: me.id,
       updated_by_name: name || me.name,
       updated_at: new Date().toISOString(),
@@ -1478,6 +1488,17 @@ export class DemoRepo implements Repo {
     if (me?.role !== 'admin') throw Object.assign(new Error('not allowed'), { code: '42501' });
     if (teamId && !this.data.teams.some((t) => t.id === teamId)) throw Object.assign(new Error('team not found'), { code: 'P0002' });
     this.sa.config = { ...this.sa.config, team_id: teamId, updated_by: me.id, updated_at: new Date().toISOString() };
+    this.saEmit();
+  }
+
+  async setStockAlertCover(days: number): Promise<void> {
+    this.stNet();
+    const me = this.stMe();
+    if (me?.role !== 'admin') throw Object.assign(new Error('not allowed'), { code: '42501' });
+    if (!Number.isInteger(days) || days < 0 || days > 365) throw Object.assign(new Error('bad days'), { code: '22023' });
+    this.sa.config = { ...this.sa.config, cover_default: days, updated_at: new Date().toISOString() };
+    const now = new Date().toISOString();
+    for (const s of STOCK_SYS) evalSystem(this.sa, s, null, { at: null, dt: '', silent: true, force: true, now });
     this.saEmit();
   }
 }

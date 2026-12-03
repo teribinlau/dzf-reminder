@@ -187,6 +187,8 @@ export interface StockAlertsApi extends StockAlertsSnapshot {
   saveRule(rule: StockAlertRuleInput): Promise<void>;
   deleteRule(id: string): Promise<void>;
   setTeam(teamId: string | null): Promise<void>;
+  /** 管理员：默认够卖天数（0 = 默认不按天数） */
+  setCover(days: number): Promise<void>;
 }
 
 export function useStockAlerts(): StockAlertsApi {
@@ -226,7 +228,17 @@ export function useStockAlerts(): StockAlertsApi {
     },
     [repo, userId],
   );
-  return useMemo(() => ({ ...mine, reload, checkNow, loadLevels, saveRule, deleteRule, setTeam }), [mine, reload, checkNow, loadLevels, saveRule, deleteRule, setTeam]);
+  const setCover = useCallback(
+    async (days: number) => {
+      await repo.setStockAlertCover(days);
+      await reloadStockAlerts(repo, userId);
+    },
+    [repo, userId],
+  );
+  return useMemo(
+    () => ({ ...mine, reload, checkNow, loadLevels, saveRule, deleteRule, setTeam, setCover }),
+    [mine, reload, checkNow, loadLevels, saveRule, deleteRule, setTeam, setCover],
+  );
 }
 
 /** 现在有几条预警（「仓库」页签上的数字） */

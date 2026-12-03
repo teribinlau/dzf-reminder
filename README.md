@@ -21,7 +21,7 @@ supabase/       数据库迁移（表 + 行级权限 + 实时）、初始班组�
 ### 1.1 Supabase（数据库 + 登录）
 
 1. https://supabase.com → New project，**Region 选 Frankfurt (eu-central-1)**。
-2. 左侧 SQL Editor → 新建查询，把 `supabase/migrations/` 里的 `0001_init.sql`、`0002_sync_source.sql`、`0003_submissions.sql`、`0004_profile_teams.sql`、`0005_attachments.sql`、`0006_discussions.sql`、`0007_discussion_due_date.sql`、`0008_tighten_writes.sql`、`0009_profiles_self_update.sql`、`0010_reminders_de.sql`、`0011_stocktakes.sql`、`0012_remove_member.sql`、`0013_stocktake_none.sql`、`0014_tidy.sql`、`0015_stock_alerts.sql` 按顺序整段粘贴运行；再运行 `supabase/seed.sql`（建 4 个班组）。
+2. 左侧 SQL Editor → 新建查询，把 `supabase/migrations/` 里的 `0001_init.sql`、`0002_sync_source.sql`、`0003_submissions.sql`、`0004_profile_teams.sql`、`0005_attachments.sql`、`0006_discussions.sql`、`0007_discussion_due_date.sql`、`0008_tighten_writes.sql`、`0009_profiles_self_update.sql`、`0010_reminders_de.sql`、`0011_stocktakes.sql`、`0012_remove_member.sql`、`0013_stocktake_none.sql`、`0014_tidy.sql`、`0015_stock_alerts.sql`、`0016_stock_cover.sql` 按顺序整段粘贴运行；再运行 `supabase/seed.sql`（建 4 个班组）。
 3. Authentication → Providers → Email：保持开启。
    Authentication → URL Configuration：Site URL 填 Vercel 域名（如 `https://dzf-reminder.vercel.app`），Redirect URLs 加同一个地址。
    Authentication → Email Templates → Magic Link：在正文里加上验证码 `{{ .Token }}`，例如
@@ -373,17 +373,33 @@ npm run tauri build         # 本机打安装包
   - 每个系统第一次处理只当底数（不算「变成 0」）。改规则只重新算预警页，不建提醒（页面上标「改规则时列出的，没发提醒」）。
   - 一次同步里一下子很多 SKU 变成 0（≥ 20 个且 ≥ 原来有货的 30%）：多半是没读全，先不算，预警页上提示，管理员会弹一条提示；
     管理员可以「照样算」，不然等下一次同步（下一次和上次正常的数比）。
-- 提醒：一次同步里新出现的（或者从低于下限变成 0 的）合成一条，标题如「库存预警：3 个 SKU 缺货、2 个低于下限」，备注一个 SKU 一行（最多 60 个），
+- 提醒：一次同步里新出现的（或者从库存紧张变成 0 的）合成一条，标题如「库存预警：3 个 SKU 缺货、2 个库存紧张」，备注一个 SKU 一行（最多 60 个），
   中、德两种语言；派给管理员在预警页上选的班组，有缺货的是高优先级，马上到期、过期每 60 分钟再提醒、节假日也提醒，记在选班组的管理员名下。
   没选班组 = 只在预警页上列。补货之前同一个 SKU 不再提醒；可用补回 ≥ N（没设 N 的：> 0）自动从预警里去掉（提醒要有人点完成）。
   提醒卡片上标「库存预警」，详情里有「打开预警页」。
-- 预警页：缺货在前、低于下限在后，可以按系统筛、按 SKU / 客户搜；每条有在库 / 待出 / 暂存不良 / 之前多少、从什么时候起，
+- 预警页：缺货在前、库存紧张在后，可以按系统筛、按 SKU / 客户搜；每条有在库 / 待出 / 暂存不良 / 之前多少、从什么时候起，
   按钮 **查库位**（跳到 SKU 查询）、**规则**（带好这个 SKU 打开规则表单）、**以后不提醒**。「现在检查」手动查一次。
   规则表单里客户、SKU 从上次处理的库存里选，填了 N 会预览「按现在的库存会列出几个」。
 - 权限：看、改规则 —— 已激活的成员；选班组、「照样算」—— 管理员。表上没有写策略，只能走函数（交数据的人也只能交，判断都在数据库里）。
 - 代码：`src/lib/stockAlerts.ts`（规则、提醒文字 —— 和数据库里的函数一模一样，演示模式和预览用；随机场景下和数据库逐步对过）、
   `src/lib/useStockAlerts.ts`（后台检查、实时更新）、`src/components/stockalert/StockAlertView.tsx`。
-  演示模式里 `window.__dzfDemoStockSync({DZF: [[SKU, 客户, 在库, 待出, 别的]…]})` 模拟一次同步。
+  演示模式里 `window.__dzfDemoStockSync({DZF: [[SKU, 客户, 在库, 待出, 别的, 7 天出库, 30 天出库]…]})` 模拟一次同步（后两个可以不给）。
+
+### 够卖不到几天（v0.8.13）
+
+- 除了「低于 N 件」，还按 **最近出库** 算够卖几天：每天出库 = max(7 天出库 ÷ 7, 30 天出库 ÷ 30)（取快的，最近突然卖得快也能早发现），
+  够卖天数 = 可用 ÷ 每天出库，**不到 X 天** 就列进「库存紧张」。最近 7 天、30 天都没出库的不按天数算。
+  为了和数据库算得一模一样，比较用整数：可用 × 210 < max(30 × 7 天出库, 7 × 30 天出库) × X；够卖天数显示一位小数。
+- X：管理员在预警页上设默认（默认 7 天，0 = 默认不按天数）；规则里按客户 / 单个 SKU 改（空 = 跟默认，0 = 这个客户 / SKU 不按天数）。
+  「以后不提醒」也把天数关掉。改默认天数和改规则一样只重新算预警页，不建提醒。
+- 出库数从哪来：WMS「报表管理 → SKU动销率」（每天 9 点左右算一次，只有最近 90 天有出库的 SKU）。「同步库存」书签同步完库存顺手读它，
+  存在 SKU 工具数据项目里（`sku-kuwei-data` 的 `/api/push` 收 `rate`，`/api/rate` 给主站），主站 `/api/stock?levels=1` 在这个系统的
+  动销和库存是同一次同步时，每行后面加 `[7 天出库, 30 天出库]`（报表里没有的 = 0），不是同一次的就不加。
+  没读到动销的系统（比如那台电脑没登录这个仓库、没有报表权限）这次只按件数和变成 0 算，预警页上提示「没有动销数据」。
+- 数据库：迁移 `0016_stock_cover.sql`（设置 `cover_default`；规则 `cover_days`；`stock_levels` / `stock_alerts` 加 `q7` / `q30` /
+  `cover_left` / `cover_days`；`stock_alert_sys.rated`；`stock_alert_rule_save` 多了 `p_cover`；新函数 `stock_alert_set_cover`）。
+  没跑 0016 时 v0.8.13 照样能用（不显示天数，管理员看到提示）；跑了 0016 而有人还在用 v0.8.12 也没关系（他们存规则不改天数）。
+- 预警每条多了「7 天出库 N」「够卖 X 天」，提醒备注里如「可用 47，够卖 4.7 天（< 7），7 天出库 70」。
 
 ## 4b. 手机上用（PWA）
 

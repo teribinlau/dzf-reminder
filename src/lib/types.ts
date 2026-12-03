@@ -400,7 +400,7 @@ export type TidyAct =
   | { action: 'retarget'; dst: string };
 
 // ---------------------------------------------------------------------------
-// 库存预警（0015 迁移）：SKU 工具同步来的四个系统库存，按规则列出缺货 / 低于下限的 SKU
+// 库存预警（0015 迁移）：SKU 工具同步来的四个系统库存，按规则列出缺货 / 库存紧张（低于下限、0016 起还有够卖不到几天）的 SKU
 // ---------------------------------------------------------------------------
 export type StockSys = 'B3' | 'DECGN' | 'HP' | 'DZF';
 export const STOCK_SYS: StockSys[] = ['B3', 'DECGN', 'HP', 'DZF'];
@@ -410,6 +410,8 @@ export interface StockAlertConfig {
   team_id: string | null;
   /** 最近一次处理过的 SKU 工具数据（md5） */
   md5: string;
+  /** 默认「够卖不到几天」就预警（0016 迁移；0 = 都不按天数）。没跑 0016 时没有这一列 */
+  cover_default?: number;
   updated_by: string | null;
   updated_at: string;
 }
@@ -424,6 +426,8 @@ export interface StockAlertRule {
   min_qty: number | null;
   /** 从有货变成 0 预警 */
   zero: boolean;
+  /** 够卖不到几天预警：null = 跟默认，0 = 不按天数（0016 迁移） */
+  cover_days?: number | null;
   updated_by: string | null;
   updated_by_name: string;
   updated_at: string;
@@ -440,6 +444,8 @@ export interface StockAlertSys {
   held_dt: string;
   held_drop: number | null;
   held_total: number | null;
+  /** 处理的那次同步带没带动销（0016 迁移） */
+  rated?: boolean | null;
 }
 
 export type StockAlertKind = 'zero' | 'low';
@@ -459,6 +465,13 @@ export interface StockAlert {
   prev_avail: number | null;
   /** 系统里已经没有这个 SKU 的库存了 */
   gone: boolean;
+  /** 最近 7 / 30 天出库（0016 迁移；没有动销数据 = null） */
+  q7?: number | null;
+  q30?: number | null;
+  /** 够卖几天（一位小数；没出库 / 不知道 = null） */
+  cover_left?: number | string | null;
+  /** 这条预警按的「够卖不到几天」（不按天数 = null） */
+  cover_days?: number | null;
   since: string;
   sync_at: string | null;
   /** 建过提醒的时间；改规则算出来的没有 */
@@ -476,6 +489,9 @@ export interface StockLevel {
   out_qty: number;
   other: number;
   avail: number;
+  /** 最近 7 / 30 天出库；那次同步没带动销 = null */
+  q7?: number | null;
+  q30?: number | null;
 }
 
 export interface StockAlertState {
@@ -496,4 +512,5 @@ export interface StockAlertResult {
   reminder: string | null;
 }
 
-export type StockAlertRuleInput = Pick<StockAlertRule, 'sys' | 'cust' | 'sku' | 'min_qty' | 'zero'>;
+/** 规则表单交的：cover_days null = 跟默认，0 = 不按天数 */
+export type StockAlertRuleInput = Pick<StockAlertRule, 'sys' | 'cust' | 'sku' | 'min_qty' | 'zero'> & { cover_days: number | null };

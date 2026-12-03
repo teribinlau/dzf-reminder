@@ -3,21 +3,27 @@ import { useTranslation } from 'react-i18next';
 import { askConfirm, useStore } from '../../lib/store';
 import { hhmm } from '../../lib/stocktake';
 import { useStockAlerts, type CheckError } from '../../lib/useStockAlerts';
-import { customersOf, effectiveRule, previewRule, sortAlerts, stockSysName } from '../../lib/stockAlerts';
+import { alertReasons, coverDefaultOf, customersOf, effectiveRule, previewRule, sortAlerts, stockSysName } from '../../lib/stockAlerts';
 import { STOCK_SYS, type StockAlert, type StockAlertRule, type StockAlertRuleInput, type StockSys } from '../../lib/types';
 import { IconEdit, IconRefresh, IconSearch, IconTrash } from '../Icons';
 
 type Tab = 'list' | 'rules';
 type SysFilter = 'all' | StockSys;
 
-/** 规则表单里正在改的那条（min 是输入框里的字） */
+/** 规则表单里正在改的那条（min、cover 是输入框里的字；cover 空 = 跟默认） */
 interface Draft {
   sys: StockSys;
   cust: string;
   sku: string;
   min: string;
   zero: boolean;
+  cover: string;
 }
+
+/** 管理员选默认够卖天数的选项（现在的值不在里面就加上） */
+const COVER_CHOICES = [0, 3, 5, 7, 10, 14, 21, 30, 45, 60, 90];
+/** 够卖天数：数据库 numeric 可能是字符串 → 一位小数的字 */
+const days1 = (v: number | string | null | undefined) => (v == null ? '' : Number(v).toFixed(1));
 
 const teamName = (t: { name_zh: string; name_de: string }, lang: string) => (lang.startsWith('de') ? t.name_de : t.name_zh);
 
@@ -30,10 +36,17 @@ function checkErrText(e: CheckError, t: (k: string, o?: Record<string, unknown>)
 
 function AlertRow({ a, lang, onLookup, onRule, onMute }: { a: StockAlert; lang: string; onLookup: () => void; onRule: () => void; onMute: () => void }) {
   const { t } = useTranslation();
+  const why = alertReasons(a);
   const facts = [
     t('stockAlert.onhand', { n: a.onhand }),
     a.out_qty ? t('stockAlert.out', { n: a.out_qty }) : '',
     a.other ? t('stockAlert.other', { n: a.other }) : '',
+    a.q7 != null ? t('stockAlert.q7', { n: a.q7 }) : '',
+    a.kind === 'low' && a.cover_left != null
+      ? why.cover
+        ? t('stockAlert.coverLeftBelow', { d: days1(a.cover_left), n: a.cover_days })
+        : t('stockAlert.coverLeft', { d: days1(a.cover_left) })
+      : '',
     a.prev_avail != null ? t('stockAlert.prev', { n: a.prev_avail }) : '',
   ]
     .filter(Boolean)
@@ -55,7 +68,7 @@ function AlertRow({ a, lang, onLookup, onRule, onMute }: { a: StockAlert; lang: 
       <div className="sa-side">
         <span className={`sa-qty ${a.kind}`}>
           <b>{a.avail}</b>
-          <small>{a.kind === 'low' && a.min_qty != null ? t('stockAlert.belowN', { n: a.min_qty }) : t('stockAlert.avail')}</small>
+          <small>{why.min ? t('stockAlert.belowN', { n: a.min_qty }) : why.cover ? t('stockAlert.coverShort', { d: days1(a.cover_left) }) : t('stockAlert.avail')}</small>
         </span>
         <span className="sa-actions">
           <button className="mini-btn" onClick={onLookup}>
@@ -73,15 +86,23 @@ function AlertRow({ a, lang, onLookup, onRule, onMute }: { a: StockAlert; lang: 
   );
 }
 
-function ruleText(r: Pick<StockAlertRule, 'min_qty' | 'zero'>, t: (k: string, o?: Record<string, unknown>) => string): string {
-  if (r.min_qty == null && !r.zero) return t('stockAlert.ruleOff');
-  return [r.min_qty != null ? t('stockAlert.ruleMin', { n: r.min_qty }) : '', r.zero ? t('stockAlert.ruleZero') : t('stockAlert.ruleNoZero')].filter(Boolean).join(' · ');
+/** 规则一句话；coverDefault = null：数据库没跑 0016，不提天数 */
+function ruleText(r: Pick<StockAlertRule, 'min_qty' | 'zero' | 'cover_days'>, coverDefault: number | null, t: (k: string, o?: Record<string, unknown>) => string): string {
+  const cover = coverDefault == null ? 0 : (r.cover_days ?? coverDefault);
+  if (r.min_qty == null && !r.zero && cover === 0) return t('stockAlert.ruleOff');
+  return [
+    r.min_qty != null ? t('stockAlert.ruleMin', { n: r.min_qty }) : '',
+    coverDefault == null ? '' : cover === 0 ? t('stockAlert.ruleNoCover') : t(r.cover_days == null ? 'stockAlert.ruleCoverDefault' : 'stockAlert.ruleCover', { n: cover }),
+    r.zero ? t('stockAlert.ruleZero') : t('stockAlert.ruleNoZero'),
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }
 
 /**
- * 「仓库」→「预警」：四个系统的库存每次同步后按规则对一遍 —— 从有货变成 0、低于设定的件数。
- *   - 预警：缺货在前、低于下限在后；每条可以去查库位、改这个 SKU 的规则、以后不提醒。
- *   - 规则：按客户设 N，个别 SKU 单独设；没设规则的客户只看「变成 0」。
+ * 「仓库」→「预警」：四个系统的库存每次同步后按规则对一遍 —— 从有货变成 0、低于设定的件数、按最近出库够卖不到几天（0016）。
+ *   - 预警：缺货在前、库存紧张在后；每条可以去查库位、改这个 SKU 的规则、以后不提醒。
+ *   - 规则：按客户设 N 和天数，个别 SKU 单独设；没设规则的客户看「变成 0」和默认天数（管理员设，默认 7 天）。
  *   - 新出现的预警由数据库建一条提醒派给设置里的班组（管理员选）。
  */
 export function StockAlertView({ active, onLookup }: { active: boolean; onLookup: (sku: string) => void }) {
@@ -125,6 +146,12 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
   );
   const held = (st?.sys ?? []).filter((s) => s.held_at);
   const team = teams.find((x) => x.id === st?.config?.team_id) ?? null;
+  /** 数据库跑了 0016（能按够卖天数算） */
+  const coverReady = typeof st?.config?.cover_default === 'number';
+  /** 算的时候用的默认天数（没跑 0016 = 0，不按天数） */
+  const coverDef = coverReady ? coverDefaultOf(st?.config) : 0;
+  /** 同步过、但这次没带动销数据的系统（这些不按天数算） */
+  const noRate = coverReady && coverDef > 0 ? (st?.sys ?? []).filter((x) => x.sync_at && x.rated === false).map((x) => stockSysName(x.sys, lang)) : [];
 
   const checkNow = async (force: StockSys[] = []) => {
     try {
@@ -148,17 +175,18 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
   };
 
   const openDraft = (d: Partial<Draft> & { sys: StockSys }) => {
-    setDraft({ cust: '', sku: '', min: '', zero: true, ...d });
+    setDraft({ cust: '', sku: '', min: '', zero: true, cover: '', ...d });
     setTab('rules');
   };
+  const coverText = (r: StockAlertRule | null) => (r?.cover_days != null ? String(r.cover_days) : '');
   const ruleFor = (a: StockAlert) => {
-    const r = effectiveRule(st?.rules ?? [], a.sys, a.sku, a.cust);
-    openDraft({ sys: a.sys, cust: a.cust, sku: a.sku, min: r.min != null ? String(r.min) : '', zero: r.zero });
+    const r = effectiveRule(st?.rules ?? [], a.sys, a.sku, a.cust, coverDef);
+    openDraft({ sys: a.sys, cust: a.cust, sku: a.sku, min: r.min != null ? String(r.min) : '', zero: r.zero, cover: coverText(r.rule) });
   };
   const mute = async (a: StockAlert) => {
     if (!(await askConfirm({ body: t('stockAlert.muteAsk', { sku: a.sku }), ok: t('stockAlert.mute') }))) return;
     try {
-      await data.saveRule({ sys: a.sys, cust: a.cust, sku: a.sku, min_qty: null, zero: false });
+      await data.saveRule({ sys: a.sys, cust: a.cust, sku: a.sku, min_qty: null, zero: false, cover_days: coverReady ? 0 : null });
     } catch (e) {
       pushToast({ title: t('stockAlert.err.save'), body: String((e as Error)?.message ?? e), kind: 'error' });
     }
@@ -167,9 +195,20 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
   const minVal = draft ? draft.min.trim() : '';
   const minNum = minVal === '' ? null : /^\d+$/.test(minVal) ? Number(minVal) : NaN;
   const minBad = minNum != null && (!Number.isInteger(minNum) || minNum < 1 || minNum > 1000000);
-  const draftBad = !draft || (!draft.cust.trim() && !draft.sku.trim()) || minBad;
-  const input: StockAlertRuleInput | null = draft && !draftBad ? { sys: draft.sys, cust: draft.cust.trim(), sku: draft.sku.trim(), min_qty: minNum, zero: draft.zero } : null;
-  const preview = input && data.levels ? previewRule(data.levels, st?.rules ?? [], input) : null;
+  const coverVal = draft && coverReady ? draft.cover.trim() : '';
+  const coverNum = coverVal === '' ? null : /^\d+$/.test(coverVal) ? Number(coverVal) : NaN;
+  const coverBad = coverNum != null && (!Number.isInteger(coverNum) || coverNum < 0 || coverNum > 365);
+  const draftBad = !draft || (!draft.cust.trim() && !draft.sku.trim()) || minBad || coverBad;
+  const input: StockAlertRuleInput | null =
+    draft && !draftBad ? { sys: draft.sys, cust: draft.cust.trim(), sku: draft.sku.trim(), min_qty: minNum, zero: draft.zero, cover_days: coverNum } : null;
+  /** 这条规则实际用的天数（空 = 跟默认） */
+  const inputCover = input ? (input.cover_days ?? coverDef) : 0;
+  const preview = input && data.levels && (input.min_qty != null || inputCover > 0) ? previewRule(data.levels, st?.rules ?? [], input, coverDef) : null;
+  const previewWhy = input
+    ? [input.min_qty != null ? t('stockAlert.fWhyMin', { n: input.min_qty }) : '', inputCover > 0 ? t('stockAlert.fWhyCover', { n: inputCover }) : '']
+        .filter(Boolean)
+        .join(` ${t('stockAlert.fWhyOr')} `)
+    : '';
   const custOptions = useMemo(() => (draft && data.levels ? customersOf(data.levels, draft.sys) : []), [draft?.sys, data.levels]); // eslint-disable-line react-hooks/exhaustive-deps
   const skuOptions = useMemo(() => {
     if (!draft || !data.levels) return [];
@@ -204,6 +243,14 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
       pushToast({ title: t('stockAlert.err.save'), body: String((e as Error)?.message ?? e), kind: 'error' });
     }
   };
+  const pickCover = async (days: number) => {
+    try {
+      await data.setCover(days);
+    } catch (e) {
+      pushToast({ title: t('stockAlert.err.save'), body: String((e as Error)?.message ?? e), kind: 'error' });
+    }
+  };
+  const coverChoices = [...new Set([...COVER_CHOICES, coverDef])].sort((a, b) => a - b);
 
   if (st && !st.ready) {
     return (
@@ -234,6 +281,7 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
         <div className="st-admin sa-status">
           <span>{syncLine ? t('stockAlert.synced', { list: syncLine }) : t('stockAlert.neverSynced')}</span>
           {data.checkedAt > 0 && <span>· {t('stockAlert.checkedAt', { time: hhmm(new Date(data.checkedAt).toISOString()) })}</span>}
+          {noRate.length > 0 && <span id="sa-norate">· {t('stockAlert.noRate', { list: noRate.join(lang.startsWith('de') ? ', ' : '、') })}</span>}
         </div>
         <div className="st-admin sa-team">
           <span>{t('stockAlert.teamLabel')}</span>
@@ -251,6 +299,27 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
           )}
           {!team && ready && <span className="muted">{t('stockAlert.teamNoneHint')}</span>}
         </div>
+        {ready && (coverReady || isAdmin) && (
+          <div className="st-admin sa-team sa-cover">
+            <span>{t('stockAlert.coverLabel')}</span>
+            {!coverReady ? (
+              <span className="muted" id="sa-need-cover">
+                {t('stockAlert.needCover')}
+              </span>
+            ) : isAdmin ? (
+              <select id="sa-cover" value={coverDef} onChange={(e) => void pickCover(Number(e.target.value))}>
+                {coverChoices.map((n) => (
+                  <option key={n} value={n}>
+                    {n === 0 ? t('stockAlert.coverOff') : t('stockAlert.coverDays', { n })}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <b id="sa-cover-text">{coverDef === 0 ? t('stockAlert.coverOff') : t('stockAlert.coverDays', { n: coverDef })}</b>
+            )}
+            {coverReady && coverDef > 0 && <span className="muted">{t('stockAlert.coverHint')}</span>}
+          </div>
+        )}
         <div className="st-admin td-bar">
           <div className="seg sm" role="tablist">
             <button role="tab" aria-selected={tab === 'list'} className={tab === 'list' ? 'active' : ''} onClick={() => setTab('list')} id="sa-tab-list">
@@ -330,7 +399,11 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
         {st && tab === 'rules' && (
           <>
             <div className="td-note">
-              <span>{t('stockAlert.defaultRule')}</span>
+              <span>
+                {t('stockAlert.defaultRule')}
+                {coverDef > 0 && t('stockAlert.defaultCover', { n: coverDef })}
+                {t(coverReady ? 'stockAlert.defaultTail' : 'stockAlert.defaultTailMin')}
+              </span>
               {!draft && (
                 <button className="mini-btn on" id="sa-add-rule" onClick={() => openDraft({ sys: sys === 'all' ? 'B3' : sys })}>
                   {t('stockAlert.addRule')}
@@ -391,6 +464,18 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
                   <span>{t('stockAlert.fMin')}</span>
                   <input id="sa-f-min" inputMode="numeric" value={draft.min} onChange={(e) => setDraft({ ...draft, min: e.target.value })} placeholder={t('stockAlert.fMinPh')} />
                 </label>
+                {coverReady && (
+                  <label>
+                    <span>{t('stockAlert.fCover')}</span>
+                    <input
+                      id="sa-f-cover"
+                      inputMode="numeric"
+                      value={draft.cover}
+                      onChange={(e) => setDraft({ ...draft, cover: e.target.value })}
+                      placeholder={coverDef > 0 ? t('stockAlert.fCoverPh', { n: coverDef }) : t('stockAlert.fCoverPhOff')}
+                    />
+                  </label>
+                )}
                 <label className="sa-check">
                   <input type="checkbox" id="sa-f-zero" checked={draft.zero} onChange={(e) => setDraft({ ...draft, zero: e.target.checked })} />
                   <span>{t('stockAlert.fZero')}</span>
@@ -400,11 +485,13 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
                     {draftBad
                       ? minBad
                         ? t('stockAlert.fMinBad')
-                        : t('stockAlert.fNeed')
-                      : input && input.min_qty == null && !input.zero
+                        : coverBad
+                          ? t('stockAlert.fCoverBad')
+                          : t('stockAlert.fNeed')
+                      : input && input.min_qty == null && !input.zero && inputCover === 0
                         ? t('stockAlert.fOff')
-                        : preview != null && input?.min_qty != null
-                          ? t('stockAlert.fPreview', { count: preview, n: input.min_qty })
+                        : preview != null
+                          ? t('stockAlert.fPreview', { count: preview, why: previewWhy })
                           : input?.sku
                             ? t('stockAlert.fSkuWins')
                             : ''}
@@ -426,14 +513,14 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
                 {rules
                   .filter((r) => r.sys === s)
                   .map((r) => (
-                    <div className={`sa-rule ${r.min_qty == null && !r.zero ? 'off' : ''}`} key={r.id} data-rule={r.sku || r.cust}>
+                    <div className={`sa-rule ${r.min_qty == null && !r.zero && (coverReady ? (r.cover_days ?? coverDef) : 0) === 0 ? 'off' : ''}`} key={r.id} data-rule={r.sku || r.cust}>
                       <div className="td-row-main">
                         <span className="sa-head">
                           <span className="td-tag">{r.sku ? t('stockAlert.kindSku') : t('stockAlert.kindCust')}</span>
                           <b className="sa-sku">{r.sku || r.cust}</b>
                           {r.sku && r.cust && <span className="sa-cust">{r.cust}</span>}
                         </span>
-                        <span className="td-meta">{ruleText(r, t)}</span>
+                        <span className="td-meta">{ruleText(r, coverReady ? coverDef : null, t)}</span>
                         <span className="td-meta">{t('stockAlert.ruleBy', { name: r.updated_by_name || '—', time: hhmm(r.updated_at) })}</span>
                       </div>
                       <span className="sa-actions">
@@ -441,7 +528,7 @@ export function StockAlertView({ active, onLookup }: { active: boolean; onLookup
                           className="icon-btn"
                           aria-label={t('stockAlert.edit')}
                           title={t('stockAlert.edit')}
-                          onClick={() => openDraft({ sys: r.sys, cust: r.cust, sku: r.sku, min: r.min_qty != null ? String(r.min_qty) : '', zero: r.zero })}
+                          onClick={() => openDraft({ sys: r.sys, cust: r.cust, sku: r.sku, min: r.min_qty != null ? String(r.min_qty) : '', zero: r.zero, cover: coverText(r) })}
                         >
                           <IconEdit size={15} />
                         </button>
