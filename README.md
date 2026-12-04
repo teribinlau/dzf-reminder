@@ -21,7 +21,7 @@ supabase/       数据库迁移（表 + 行级权限 + 实时）、初始班组�
 ### 1.1 Supabase（数据库 + 登录）
 
 1. https://supabase.com → New project，**Region 选 Frankfurt (eu-central-1)**。
-2. 左侧 SQL Editor → 新建查询，把 `supabase/migrations/` 里的 `0001_init.sql`、`0002_sync_source.sql`、`0003_submissions.sql`、`0004_profile_teams.sql`、`0005_attachments.sql`、`0006_discussions.sql`、`0007_discussion_due_date.sql`、`0008_tighten_writes.sql`、`0009_profiles_self_update.sql`、`0010_reminders_de.sql`、`0011_stocktakes.sql`、`0012_remove_member.sql`、`0013_stocktake_none.sql`、`0014_tidy.sql`、`0015_stock_alerts.sql`、`0016_stock_cover.sql` 按顺序整段粘贴运行；再运行 `supabase/seed.sql`（建 4 个班组）。
+2. 左侧 SQL Editor → 新建查询，把 `supabase/migrations/` 里的 `0001_init.sql`、`0002_sync_source.sql`、`0003_submissions.sql`、`0004_profile_teams.sql`、`0005_attachments.sql`、`0006_discussions.sql`、`0007_discussion_due_date.sql`、`0008_tighten_writes.sql`、`0009_profiles_self_update.sql`、`0010_reminders_de.sql`、`0011_stocktakes.sql`、`0012_remove_member.sql`、`0013_stocktake_none.sql`、`0014_tidy.sql`、`0015_stock_alerts.sql`、`0016_stock_cover.sql`、`0017_stock_alert_safeupdate.sql` 按顺序整段粘贴运行；再运行 `supabase/seed.sql`（建 4 个班组）。
 3. Authentication → Providers → Email：保持开启。
    Authentication → URL Configuration：Site URL 填 Vercel 域名（如 `https://dzf-reminder.vercel.app`），Redirect URLs 加同一个地址。
    Authentication → Email Templates → Magic Link：在正文里加上验证码 `{{ .Token }}`，例如
@@ -400,6 +400,9 @@ npm run tauri build         # 本机打安装包
   `cover_left` / `cover_days`；`stock_alert_sys.rated`；`stock_alert_rule_save` 多了 `p_cover`；新函数 `stock_alert_set_cover`）。
   没跑 0016 时 v0.8.13 照样能用（不显示天数，管理员看到提示）；跑了 0016 而有人还在用 v0.8.12 也没关系（他们存规则不改天数）。
 - 预警每条多了「7 天出库 N」「够卖 X 天」，提醒备注里如「可用 47，够卖 4.7 天（< 7），7 天出库 70」。
+- 迁移 `0017_stock_alert_safeupdate.sql`（2026-12-04）：Supabase 的 API 连接加载了 pg-safeupdate，**函数里不带 WHERE 的 UPDATE / DELETE 也会报错**
+  （「UPDATE requires a WHERE clause」；在 SQL Editor 里跑不会，那里没加载）。`stock_alert_eval` 里四句整表 UPDATE 临时表加了 `where true`，别的没变。
+  以后写函数：整表更新也要写 `where true`。
 
 ## 4b. 手机上用（PWA）
 
